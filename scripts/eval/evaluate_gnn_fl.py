@@ -1,9 +1,10 @@
+# evaluate_gnn_fl.py
 import argparse
 import csv
 import glob
 import os
 import random
-from typing import Dict, List, Tuple
+from typing import List
 
 import numpy as np
 import torch
@@ -29,6 +30,7 @@ def set_seed(seed: int = 1234):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
@@ -60,6 +62,7 @@ def resolve_npz_files(path_or_prefix: str) -> List[str]:
 
 def load_npz_stats(stats_from: str):
     d = np.load(stats_from)
+
     if "beta_mu_db" in d.files and "beta_sigma_db" in d.files:
         mu = float(d["beta_mu_db"])
         sigma = float(d["beta_sigma_db"])
@@ -86,7 +89,7 @@ def _normalize_01(x: np.ndarray, eps: float = 1e-12) -> np.ndarray:
 
 def flatten_samplewise(arr: np.ndarray, sample_tail_dims: int):
     """
-    把前面的 leading dimensions 攤平成 sample 維度。
+    把 leading dimensions 攤平成 sample 維度。
 
     Static:
       beta [N,A,U] -> [N,A,U]
@@ -347,7 +350,19 @@ def load_labeled_samples(
 
         d = np.load(path)
 
-        required = ["beta", "pilot", "ue_pos", "ap_pos", "H", "Hhat", "A", "S", "p", "sum_rate"]
+        required = [
+            "beta",
+            "pilot",
+            "ue_pos",
+            "ap_pos",
+            "H",
+            "Hhat",
+            "A",
+            "S",
+            "p",
+            "sum_rate",
+        ]
+
         for key in required:
             if key not in d.files:
                 raise KeyError(f"{path} missing required key: {key}")
@@ -454,6 +469,14 @@ def priority_greedy_schedule(
     lambda_I: float,
     lambda_pc: float,
 ):
+    """
+    用 priority score 進行 greedy scheduling。
+
+    注意：
+      此函式會選 priority 最大的 min(U, K*Q) 個 UE，
+      所以 overloaded case 下即使所有 priority score < 1，
+      仍然會選出 K*Q 個 UE。
+    """
     U = A_mat.shape[0]
     kappa = build_proxy_kappa(beta, A_mat)
 
@@ -578,15 +601,14 @@ def compute_sr_for_prediction(
 
             return float(sr)
 
-        elif mode == "direct":
+        if mode == "direct":
             V = local_lmmse_combining(Hhat_i, A_i, S_pred, p_init, cfg)
             C, n_eff = effective_coupling(H_i, V, A_i, cfg)
             sr = sum_rate(C, n_eff, S_pred, p_init, cfg)
 
             return float(sr)
 
-        else:
-            raise ValueError("sr_compute_mode must be direct or wmmse")
+        raise ValueError("sr_compute_mode must be direct or wmmse")
 
     except Exception as e:
         print(f"[Warning] SR computation failed: {e}")
@@ -671,6 +693,10 @@ def evaluate(args):
     pred_sched_ratios = []
     true_sched_ratios = []
 
+    admission_precision_list = []
+    admission_recall_list = []
+    admission_jaccard_list = []
+
     power_mae_all_list = []
     power_rmse_all_list = []
     power_mae_sched_list = []
@@ -680,6 +706,9 @@ def evaluate(args):
     teacher_sr_list = []
 
     schedule_match_list = []
+
+    # Per-sample detail rows for Sum-rate CDF.
+    detail_rows = []
 
     with torch.no_grad():
         for i in range(Ns):
@@ -736,6 +765,9 @@ def evaluate(args):
                     base_power=base_power,
                 )
 
+                pred_priority = pred_priority.squeeze(-1) if pred_priority.ndim > 1 else pred_priority
+                pred_power = pred_power.squeeze(-1) if pred_power.ndim > 1 else pred_power
+
             pred_pri_u = pred_priority[ue_mask]
             true_pri_u = graph.y_priority[ue_mask]
 
@@ -744,14 +776,19 @@ def evaluate(args):
             pred_pri_np = pred_pri_u.detach().cpu().numpy()
             true_pri_np = true_pri_u.detach().cpu().numpy()
 
-            priority_losses.append(float(loss_pri.item()))
-            priority_mse_list.append(float(np.mean((pred_pri_np - true_pri_np) ** 2)))
-            priority_mae_list.append(float(np.mean(np.abs(pred_pri_np - true_pri_np))))
-            priority_corr_list.append(corrcoef_safe(pred_pri_np, true_pri_np))
+            priority_loss_i = float(loss_pri.item())
+            priority_mse_i = float(np.mean((pred_pri_np - true_pri_np) ** 2))
+            priority_mae_i = float(np.mean(np.abs(pred_pri_np - true_pri_np)))
+            priority_corr_i = float(corrcoef_safe(pred_pri_np, true_pri_np))
 
-            pred_sched_ratios.append(float(np.mean(pred_pri_np > 1.0)))
-            true_sched_ratios.append(float((S_true_i.sum(axis=1) > 0).mean()))
+            priority_losses.append(priority_loss_i)
+            priority_mse_list.append(priority_mse_i)
+            priority_mae_list.append(priority_mae_i)
+            priority_corr_list.append(priority_corr_i)
 
+            # ------------------------------------------------------------
+            # Decode schedule from predicted priority
+            # ------------------------------------------------------------
             S_pred = priority_greedy_schedule(
                 beta=beta_i,
                 pilot_id=pilot_i,
@@ -763,25 +800,65 @@ def evaluate(args):
                 lambda_pc=float(cfg.lambda_pc),
             )
 
+            # ------------------------------------------------------------
+            # Correct scheduling metrics
+            # ------------------------------------------------------------
+            pred_scheduled = S_pred.sum(axis=1) > 0
+            true_scheduled = S_true_i.sum(axis=1) > 0
+
+            pred_sched_ratio_i = float(pred_scheduled.mean())
+            true_sched_ratio_i = float(true_scheduled.mean())
+
+            pred_sched_ratios.append(pred_sched_ratio_i)
+            true_sched_ratios.append(true_sched_ratio_i)
+
             schedule_match = float(np.mean(S_pred == S_true_i))
             schedule_match_list.append(schedule_match)
+
+            common = np.logical_and(pred_scheduled, true_scheduled).sum()
+            union = np.logical_or(pred_scheduled, true_scheduled).sum()
+
+            pred_count = pred_scheduled.sum()
+            true_count = true_scheduled.sum()
+
+            admission_precision = float(common / max(pred_count, 1))
+            admission_recall = float(common / max(true_count, 1))
+            admission_jaccard = float(common / max(union, 1))
+
+            admission_precision_list.append(admission_precision)
+            admission_recall_list.append(admission_recall)
+            admission_jaccard_list.append(admission_jaccard)
+
+            # ------------------------------------------------------------
+            # Power metrics and SR mode
+            # ------------------------------------------------------------
+            power_mae_all_i = float("nan")
+            power_rmse_all_i = float("nan")
+            power_mae_sched_i = float("nan")
+            power_rmse_sched_i = float("nan")
 
             if args.model_type == "priority_power":
                 pred_power_u = pred_power[ue_mask].detach().cpu().numpy().astype(np.float32)
                 true_power_u = p_true_i.astype(np.float32)
 
                 diff_all = pred_power_u - true_power_u
-                power_mae_all_list.append(float(np.mean(np.abs(diff_all))))
-                power_rmse_all_list.append(float(np.sqrt(np.mean(diff_all ** 2))))
+                power_mae_all_i = float(np.mean(np.abs(diff_all)))
+                power_rmse_all_i = float(np.sqrt(np.mean(diff_all ** 2)))
 
-                sched = S_true_i.sum(axis=1) > 0
+                power_mae_all_list.append(power_mae_all_i)
+                power_rmse_all_list.append(power_rmse_all_i)
+
+                sched = true_scheduled
                 if np.any(sched):
                     diff_sched = pred_power_u[sched] - true_power_u[sched]
-                    power_mae_sched_list.append(float(np.mean(np.abs(diff_sched))))
-                    power_rmse_sched_list.append(float(np.sqrt(np.mean(diff_sched ** 2))))
+                    power_mae_sched_i = float(np.mean(np.abs(diff_sched)))
+                    power_rmse_sched_i = float(np.sqrt(np.mean(diff_sched ** 2)))
                 else:
-                    power_mae_sched_list.append(0.0)
-                    power_rmse_sched_list.append(0.0)
+                    power_mae_sched_i = 0.0
+                    power_rmse_sched_i = 0.0
+
+                power_mae_sched_list.append(power_mae_sched_i)
+                power_rmse_sched_list.append(power_rmse_sched_i)
 
                 if args.sr_power_mode == "pred":
                     p_for_sr = pred_power_u
@@ -834,11 +911,57 @@ def evaluate(args):
             gnn_sr_list.append(gnn_sr)
             teacher_sr_list.append(teacher_sr_i)
 
+            if np.isfinite(gnn_sr) and np.isfinite(teacher_sr_i):
+                sr_gap_i = float(gnn_sr - teacher_sr_i)
+                sr_ratio_i = float(gnn_sr / teacher_sr_i) if teacher_sr_i > 0 else float("nan")
+            else:
+                sr_gap_i = float("nan")
+                sr_ratio_i = float("nan")
+
+            detail_rows.append({
+                "sample_id": int(i),
+                "dataset": args.dataset_name,
+                "model_name": args.model_name,
+                "model_type": args.model_type,
+                "split_mode": args.split_mode,
+                "test_data": args.test_data,
+                "model_path": args.model_path,
+
+                # CDF required columns
+                "teacher_sr": float(teacher_sr_i),
+                "gnn_sr": float(gnn_sr),
+                "sr_gap": sr_gap_i,
+                "sr_ratio": sr_ratio_i,
+
+                # Additional per-sample metrics
+                "priority_loss": priority_loss_i,
+                "priority_mse": priority_mse_i,
+                "priority_mae": priority_mae_i,
+                "priority_corr": priority_corr_i,
+
+                "pred_sched_ratio": pred_sched_ratio_i,
+                "true_sched_ratio": true_sched_ratio_i,
+                "schedule_match": float(schedule_match),
+
+                "admission_precision": admission_precision,
+                "admission_recall": admission_recall,
+                "admission_jaccard": admission_jaccard,
+
+                "power_mae_all": power_mae_all_i,
+                "power_rmse_all": power_rmse_all_i,
+                "power_mae_sched": power_mae_sched_i,
+                "power_rmse_sched": power_rmse_sched_i,
+
+                "sr_power_mode": args.sr_power_mode,
+            })
+
             if (i + 1) % int(args.print_every) == 0:
                 print(
                     f"[{i+1}/{Ns}] "
                     f"pri_loss={np.nanmean(priority_losses):.6f} | "
                     f"corr={np.nanmean(priority_corr_list):.4f} | "
+                    f"pred_sched={np.nanmean(pred_sched_ratios):.4f} | "
+                    f"true_sched={np.nanmean(true_sched_ratios):.4f} | "
                     f"gnn_sr={np.nanmean(gnn_sr_list):.3f} | "
                     f"teacher_sr={np.nanmean(teacher_sr_list):.3f}"
                 )
@@ -859,17 +982,25 @@ def evaluate(args):
         "test_data": args.test_data,
         "model_path": args.model_path,
         "n_samples": int(Ns),
+
         "priority_loss": float(np.nanmean(priority_losses)),
         "priority_mse": float(np.nanmean(priority_mse_list)),
         "priority_mae": float(np.nanmean(priority_mae_list)),
         "priority_corr": float(np.nanmean(priority_corr_list)),
+
         "pred_sched_ratio": float(np.nanmean(pred_sched_ratios)),
         "true_sched_ratio": float(np.nanmean(true_sched_ratios)),
         "schedule_match": float(np.nanmean(schedule_match_list)),
+
+        "admission_precision": float(np.nanmean(admission_precision_list)),
+        "admission_recall": float(np.nanmean(admission_recall_list)),
+        "admission_jaccard": float(np.nanmean(admission_jaccard_list)),
+
         "power_mae_all": float(np.nanmean(power_mae_all_list)) if power_mae_all_list else float("nan"),
         "power_rmse_all": float(np.nanmean(power_rmse_all_list)) if power_rmse_all_list else float("nan"),
         "power_mae_sched": float(np.nanmean(power_mae_sched_list)) if power_mae_sched_list else float("nan"),
         "power_rmse_sched": float(np.nanmean(power_rmse_sched_list)) if power_rmse_sched_list else float("nan"),
+
         "teacher_sr_mean": teacher_sr_mean,
         "teacher_sr_std": float(np.nanstd(teacher_sr_list)),
         "gnn_sr_mean": gnn_sr_mean,
@@ -899,6 +1030,21 @@ def evaluate(args):
 
         print(f"\n>>> Appended result to: {args.out_csv}")
 
+    if args.out_detail_csv:
+        out_dir = os.path.dirname(args.out_detail_csv)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+        if len(detail_rows) == 0:
+            print(f"[WARN] No per-sample detail rows to save: {args.out_detail_csv}")
+        else:
+            with open(args.out_detail_csv, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(detail_rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(detail_rows)
+
+            print(f">>> Saved per-sample detail CSV to: {args.out_detail_csv}")
+
     return result
 
 
@@ -910,6 +1056,13 @@ def main():
     ap.add_argument("--test_data", type=str, required=True)
     ap.add_argument("--stats_from", type=str, required=True)
     ap.add_argument("--out_csv", type=str, default="./cf_data/results/eval_results.csv")
+
+    ap.add_argument(
+        "--out_detail_csv",
+        type=str,
+        default=None,
+        help="Optional per-sample CSV for Sum-rate CDF. Contains teacher_sr and gnn_sr.",
+    )
 
     ap.add_argument("--dataset_name", type=str, default="static")
     ap.add_argument("--model_name", type=str, default="model")

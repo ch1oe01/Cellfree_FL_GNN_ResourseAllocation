@@ -1,6 +1,8 @@
 # train_fl_priority_power.py
 import argparse
 import copy
+import csv
+import os
 import random
 from collections import OrderedDict
 
@@ -21,6 +23,32 @@ def set_seed(seed: int = 1234):
 
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def save_history_csv(history, path):
+    """
+    Save FL training history to CSV.
+    """
+    if path is None:
+        return
+
+    out_dir = os.path.dirname(path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    if len(history) == 0:
+        print(f"[WARN] history is empty, skip saving: {path}")
+        return
+
+    keys = list(history[0].keys())
+
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=keys)
+        writer.writeheader()
+        for row in history:
+            writer.writerow(row)
+
+    print(f">>> Saved FL history CSV to: {path}")
 
 
 def split_dataset_iid(dataset, num_clients: int, seed: int = 1234):
@@ -520,6 +548,7 @@ def main():
     ap.add_argument("--npz", type=str, required=True)
     ap.add_argument("--out", type=str, required=True)
     ap.add_argument("--stats_from", type=str, default=None)
+    ap.add_argument("--history_csv", type=str, default=None)
 
     ap.add_argument("--topL_edges", type=int, default=8)
     ap.add_argument("--scheduled_bonus", type=float, default=1.0)
@@ -652,6 +681,7 @@ def main():
 
     best_val_loss = float("inf")
     best_state = copy.deepcopy(global_model.state_dict())
+    history = []
 
     for rnd in range(int(args.rounds)):
         power_scale = 1.0 if rnd >= int(args.power_warmup_rounds) else 0.2
@@ -746,18 +776,53 @@ def main():
 
         nac = max(num_active_clients, 1)
 
+        train_loss = round_loss_sum / nac
+        train_pri = round_pri_sum / nac
+        train_pwr = round_pwr_sum / nac
+        train_idle0 = round_idle_sum / nac
+        train_sum = round_sumloss_sum / nac
+        train_var = round_var_sum / nac
+        train_corr = round_corr_sum / nac
+        train_p_mae = round_mae_sum / nac
+        train_p_rmse = round_rmse_sum / nac
+
+        history.append(
+            {
+                "round": rnd + 1,
+                "power_scale": power_scale,
+                "train_loss": train_loss,
+                "train_priority_loss": train_pri,
+                "train_power_loss": train_pwr,
+                "train_idle_zero_loss": train_idle0,
+                "train_sum_loss": train_sum,
+                "train_var_loss": train_var,
+                "train_priority_corr": train_corr,
+                "train_power_mae_sched": train_p_mae,
+                "train_power_rmse_sched": train_p_rmse,
+                "val_loss": val_metrics["loss"],
+                "val_priority_loss": val_metrics["priority_loss"],
+                "val_power_loss": val_metrics["power_loss"],
+                "val_idle_zero_loss": val_metrics["idle_zero_loss"],
+                "val_sum_loss": val_metrics["sum_loss"],
+                "val_var_loss": val_metrics["var_loss"],
+                "val_priority_corr": val_metrics["priority_corr"],
+                "val_power_mae_sched": val_metrics["power_mae_sched"],
+                "val_power_rmse_sched": val_metrics["power_rmse_sched"],
+            }
+        )
+
         print(
             f"[Round {rnd + 1:02d}/{args.rounds}] "
             f"power_scale={power_scale:.2f} | "
-            f"train_loss={round_loss_sum / nac:.6f} | "
-            f"train_pri={round_pri_sum / nac:.6f} | "
-            f"train_pwr={round_pwr_sum / nac:.6f} | "
-            f"train_idle0={round_idle_sum / nac:.6f} | "
-            f"train_sum={round_sumloss_sum / nac:.6f} | "
-            f"train_var={round_var_sum / nac:.6f} | "
-            f"train_corr={round_corr_sum / nac:.4f} | "
-            f"train_p_mae={round_mae_sum / nac:.6f} | "
-            f"train_p_rmse={round_rmse_sum / nac:.6f} || "
+            f"train_loss={train_loss:.6f} | "
+            f"train_pri={train_pri:.6f} | "
+            f"train_pwr={train_pwr:.6f} | "
+            f"train_idle0={train_idle0:.6f} | "
+            f"train_sum={train_sum:.6f} | "
+            f"train_var={train_var:.6f} | "
+            f"train_corr={train_corr:.4f} | "
+            f"train_p_mae={train_p_mae:.6f} | "
+            f"train_p_rmse={train_p_rmse:.6f} || "
             f"val_loss={val_metrics['loss']:.6f} | "
             f"val_pri={val_metrics['priority_loss']:.6f} | "
             f"val_pwr={val_metrics['power_loss']:.6f} | "
@@ -774,7 +839,14 @@ def main():
             best_state = copy.deepcopy(global_model.state_dict())
 
     global_model.load_state_dict(best_state)
+
+    out_dir = os.path.dirname(args.out)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
     torch.save(global_model.state_dict(), args.out)
+
+    save_history_csv(history, args.history_csv)
 
     print(f">>> Saved best FL shared priority+power model to: {args.out}")
     print(f">>> Best val loss: {best_val_loss:.6f}")

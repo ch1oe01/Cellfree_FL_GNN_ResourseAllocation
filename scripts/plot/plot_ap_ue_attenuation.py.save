@@ -1,0 +1,308 @@
+# scripts/plot/plot_ap_ue_attenuation.py
+import argparse
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.collections import LineCollection
+
+
+def get_snapshot_array(arr, sample_idx=0, time_idx=None, name="array"):
+    """
+    支援 static 與 trajectory 格式。
+
+    Static:
+      beta   [N,A,U]
+      ap_pos [N,A,3]
+      ue_pos [N,U,3]
+
+    Trajectory:
+      beta   [N,T,A,U]
+      ap_pos [N,A,3] 或 [N,T,A,3]
+      ue_pos [N,T,U,3]
+    """
+    if arr.ndim == 0:
+        return arr
+
+    if time_idx is None:
+        # Static: [N,...]
+        if arr.ndim >= 2:
+            return arr[sample_idx]
+        return arr
+
+    # Trajectory: [N,T,...]
+    if arr.ndim >= 3:
+        if arr.shape[1] > time_idx:
+            return arr[sample_idx, time_idx]
+
+    raise ValueError(
+        f"Unsupported shape for {name}: {arr.shape}, "
+        f"sample_idx={sample_idx}, time_idx={time_idx}"
+    )
+
+
+def get_ap_pos(ap_pos, sample_idx=0, time_idx=None):
+    """
+    ap_pos 可能是：
+      [N,A,3]
+      [N,T,A,3]
+      [A,3]
+    """
+    if ap_pos.ndim == 2:
+        return ap_pos
+
+    if ap_pos.ndim == 3:
+        return ap_pos[sample_idx]
+
+    if ap_pos.ndim == 4:
+        if time_idx is None:
+            time_idx = 0
+        return ap_pos[sample_idx, time_idx]
+
+    raise ValueError(f"Unsupported ap_pos shape: {ap_pos.shape}")
+
+
+def get_ue_pos(ue_pos, sample_idx=0, time_idx=None):
+    """
+    ue_pos 可能是：
+      [N,U,3]
+      [N,T,U,3]
+      [U,3]
+    """
+    if ue_pos.ndim == 2:
+        return ue_pos
+
+    if ue_pos.ndim == 3:
+        return ue_pos[sample_idx]
+
+    if ue_pos.ndim == 4:
+        if time_idx is None:
+            time_idx = 0
+        return ue_pos[sample_idx, time_idx]
+
+    raise ValueError(f"Unsupported ue_pos shape: {ue_pos.shape}")
+
+
+def get_beta(beta, sample_idx=0, time_idx=None):
+    """
+    beta 可能是：
+      [N,A,U]
+      [N,T,A,U]
+      [A,U]
+    """
+    if beta.ndim == 2:
+        return beta
+
+    if beta.ndim == 3:
+        return beta[sample_idx]
+
+    if beta.ndim == 4:
+        if time_idx is None:
+            time_idx = 0
+        return beta[sample_idx, time_idx]
+
+    raise ValueError(f"Unsupported beta shape: {beta.shape}")
+
+
+def plot_ap_ue_attenuation(
+    npz_path,
+    sample_idx,
+    time_idx,
+    out_path,
+    max_links=None,
+    top_l=None,
+    title=None,
+):
+    d = np.load(npz_path)
+
+    required = ["beta", "ap_pos", "ue_pos"]
+    for k in required:
+        if k not in d.files:
+            raise KeyError(f"{npz_path} missing required key: {k}")
+
+    beta = get_beta(d["beta"], sample_idx=sample_idx, time_idx=time_idx)
+    ap_pos = get_ap_pos(d["ap_pos"], sample_idx=sample_idx, time_idx=time_idx)
+    ue_pos = get_ue_pos(d["ue_pos"], sample_idx=sample_idx, time_idx=time_idx)
+
+    # beta: [A,U]
+    A, U = beta.shape
+
+    # 只取 x, y 平面
+    ap_xy = ap_pos[:, :2]
+    ue_xy = ue_pos[:, :2]
+
+    # 訊號衰減，數值越大代表越弱
+    attenuation_db = -10.0 * np.log10(beta + 1e-30)
+
+    segments = []
+    values = []
+
+    if top_l is not None:
+        # 對每個 UE 只畫最強 top-L AP，圖會比較清楚
+        top_l = max(1, min(int(top_l), A))
+
+        for u in range(U):
+            strongest_aps = np.argsort(-beta[:, u])[:top_l]
+            for a in strongest_aps:
+                segments.append([ap_xy[a], ue_xy[u]])
+                values.append(attenuation_db[a, u])
+
+    else:
+        # 畫所有 AP-UE links
+        for a in range(A):
+            for u in range(U):
+                segments.append([ap_xy[a], ue_xy[u]])
+                values.append(attenuation_db[a, u])
+
+    segments = np.asarray(segments, dtype=np.float32)
+    values = np.asarray(values, dtype=np.float32)
+
+    # 若線太多，可抽樣避免圖完全糊掉
+    if max_links is not None and len(values) > int(max_links):
+        rng = np.random.default_rng(1234)
+        idx = rng.choice(len(values), size=int(max_links), replace=False)
+        segments = segments[idx]
+        values = values[idx]
+
+    fig, ax = plt.subplots(figsize=(8, 8))
+
+    # 衰減越大，顏色越深；所有 AP-UE 連線用 LineCollection 比逐條 plot 快
+    lc = LineCollection(
+        segments,
+        array=values,
+        cmap="viridis",
+        linewidths=0.45,
+        alpha=0.45,
+    )
+    ax.add_collection(lc)
+
+    cbar = fig.colorbar(lc, ax=ax, fraction=0.046, pad=0.04)
+    cbar.set_label("AP-UE attenuation (dB)")
+
+    ax.scatter(
+        ap_xy[:, 0],
+        ap_xy[:, 1],
+        marker="^",
+        s=80,
+        edgecolors="black",
+        linewidths=0.7,
+        label="AP",
+        zorder=3,
+    )
+
+    ax.scatter(
+        ue_xy[:, 0],
+        ue_xy[:, 1],
+        marker="o",
+        s=50,
+        edgecolors="black",
+        linewidths=0.5,
+        label="UE",
+        zorder=4,
+    )
+
+    ax.set_xlabel("x position (m)")
+    ax.set_ylabel("y position (m)")
+
+    if title is None:
+        if time_idx is None:
+            title = f"AP-UE attenuation map, sample={sample_idx}"
+        else:
+            title = f"AP-UE attenuation map, sample={sample_idx}, time={time_idx}"
+
+    ax.set_title(title)
+    ax.legend(loc="upper right")
+    ax.grid(True, linestyle="--", alpha=0.3)
+    ax.set_aspect("equal", adjustable="box")
+
+    # 自動設定邊界
+    all_xy = np.vstack([ap_xy, ue_xy])
+    margin = 10.0
+    ax.set_xlim(all_xy[:, 0].min() - margin, all_xy[:, 0].max() + margin)
+    ax.set_ylim(all_xy[:, 1].min() - margin, all_xy[:, 1].max() + margin)
+
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=300)
+    print(f"Saved attenuation map to: {out_path}")
+
+    # 同時輸出簡單統計
+    print("========== Attenuation statistics ==========")
+    print(f"AP count: {A}")
+    print(f"UE count: {U}")
+    print(f"Links plotted: {len(values)}")
+    print(f"Attenuation min : {values.min():.3f} dB")
+    print(f"Attenuation mean: {values.mean():.3f} dB")
+    print(f"Attenuation max : {values.max():.3f} dB")
+
+
+def plot_beta_heatmap(
+    npz_path,
+    sample_idx,
+    time_idx,
+    out_path,
+    title=None,
+):
+    d = np.load(npz_path)
+    beta = get_beta(d["beta"], sample_idx=sample_idx, time_idx=time_idx)
+
+    attenuation_db = -10.0 * np.log10(beta + 1e-30)
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    im = ax.imshow(attenuation_db, aspect="auto", origin="lower", cmap="viridis")
+
+    cbar = fig.colorbar(im, ax=ax)
+    cbar.set_label("AP-UE attenuation (dB)")
+
+    ax.set_xlabel("UE index")
+    ax.set_ylabel("AP index")
+
+    if title is None:
+        if time_idx is None:
+            title = f"AP-UE attenuation matrix, sample={sample_idx}"
+        else:
+            title = f"AP-UE attenuation matrix, sample={sample_idx}, time={time_idx}"
+
+    ax.set_title(title)
+
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=300)
+    print(f"Saved attenuation heatmap to: {out_path}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+
+    ap.add_argument("--npz", type=str, required=True)
+    ap.add_argument("--sample", type=int, default=0)
+    ap.add_argument("--time", type=int, default=None)
+
+    ap.add_argument("--out_map", type=str, required=True)
+    ap.add_argument("--out_heatmap", type=str, default=None)
+
+    ap.add_argument("--top_l", type=int, default=None)
+    ap.add_argument("--max_links", type=int, default=None)
+
+    args = ap.parse_args()
+
+    plot_ap_ue_attenuation(
+        npz_path=args.npz,
+        sample_idx=int(args.sample),
+        time_idx=args.time,
+        out_path=args.out_map,
+        max_links=args.max_links,
+        top_l=args.top_l,
+    )
+
+    if args.out_heatmap is not None:
+        plot_beta_heatmap(
+            npz_path=args.npz,
+            sample_idx=int(args.sample),
+            time_idx=args.time,
+            out_path=args.out_heatmap,
+        )
+
+
+if __name__ == "__main__":
+    main()
+

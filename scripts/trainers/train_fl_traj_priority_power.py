@@ -1,6 +1,7 @@
 # train_fl_traj_priority_power.py
 import argparse
 import copy
+import csv
 import glob
 import os
 import random
@@ -22,6 +23,32 @@ def set_seed(seed: int = 1234):
 
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def save_history_csv(history, path):
+    """
+    Save FL training history to CSV.
+    """
+    if path is None:
+        return
+
+    out_dir = os.path.dirname(path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    if len(history) == 0:
+        print(f"[WARN] history is empty, skip saving: {path}")
+        return
+
+    keys = list(history[0].keys())
+
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=keys)
+        writer.writeheader()
+        for row in history:
+            writer.writerow(row)
+
+    print(f">>> Saved FL history CSV to: {path}")
 
 
 def resolve_part_files(prefix_or_glob: str):
@@ -558,10 +585,8 @@ def compute_shared_losses(
     idle_mask = ue_mask & (~batch.scheduled_mask)
 
     pred_pri_u = pred_priority[ue_mask]
-    pred_pow_u = pred_power[ue_mask]
 
     y_pri_u = batch.y_priority[ue_mask]
-    y_pow_u = batch.y_power[ue_mask]
 
     loss_priority = F.smooth_l1_loss(pred_pri_u, y_pri_u)
 
@@ -819,6 +844,7 @@ def main():
     ap.add_argument("--train_prefix", type=str, required=True)
     ap.add_argument("--out", type=str, required=True)
     ap.add_argument("--stats_from", type=str, required=True)
+    ap.add_argument("--history_csv", type=str, default=None)
 
     ap.add_argument("--topL_edges", type=int, default=8)
     ap.add_argument("--scheduled_bonus", type=float, default=1.0)
@@ -910,6 +936,8 @@ def main():
     num_clients = len(client_datasets)
     cpr = min(int(args.clients_per_round), num_clients)
 
+    history = []
+
     print(
         f">>> FL traj shared config | split_mode={args.split_mode}, "
         f"num_clients={num_clients}, rounds={args.rounds}, "
@@ -941,6 +969,13 @@ def main():
         local_states = []
         local_weights = []
         local_losses = []
+        local_priority_losses = []
+        local_power_losses = []
+        local_idle_zero_losses = []
+        local_sum_losses = []
+        local_var_losses = []
+        local_power_maes = []
+        local_power_rmses = []
 
         for cid in sampled:
             local_model = PriorityPowerGNN(
@@ -980,6 +1015,13 @@ def main():
             local_states.append(copy.deepcopy(local_model.state_dict()))
             local_weights.append(float(client_sizes[cid]))
             local_losses.append(float(last_metrics["loss"]))
+            local_priority_losses.append(float(last_metrics["priority"]))
+            local_power_losses.append(float(last_metrics["power"]))
+            local_idle_zero_losses.append(float(last_metrics["idle_zero"]))
+            local_sum_losses.append(float(last_metrics["sum"]))
+            local_var_losses.append(float(last_metrics["var"]))
+            local_power_maes.append(float(last_metrics["power_mae_sched"]))
+            local_power_rmses.append(float(last_metrics["power_rmse_sched"]))
 
             print(
                 f"[Round {rnd + 1:02d}/{args.rounds}] "
@@ -1011,11 +1053,44 @@ def main():
             lambda_var=float(args.lambda_var),
         )
 
+        avg_local_loss = float(np.mean(local_losses))
+        avg_local_priority = float(np.mean(local_priority_losses))
+        avg_local_power = float(np.mean(local_power_losses))
+        avg_local_idle_zero = float(np.mean(local_idle_zero_losses))
+        avg_local_sum = float(np.mean(local_sum_losses))
+        avg_local_var = float(np.mean(local_var_losses))
+        avg_local_p_mae = float(np.mean(local_power_maes))
+        avg_local_p_rmse = float(np.mean(local_power_rmses))
+
+        history.append(
+            {
+                "round": rnd + 1,
+                "power_scale": power_scale,
+                "sampled_clients": str(sampled),
+                "avg_local_loss": avg_local_loss,
+                "avg_local_priority_loss": avg_local_priority,
+                "avg_local_power_loss": avg_local_power,
+                "avg_local_idle_zero_loss": avg_local_idle_zero,
+                "avg_local_sum_loss": avg_local_sum,
+                "avg_local_var_loss": avg_local_var,
+                "avg_local_power_mae_sched": avg_local_p_mae,
+                "avg_local_power_rmse_sched": avg_local_p_rmse,
+                "global_loss": global_metrics["loss"],
+                "global_priority_loss": global_metrics["priority"],
+                "global_power_loss": global_metrics["power"],
+                "global_idle_zero_loss": global_metrics["idle_zero"],
+                "global_sum_loss": global_metrics["sum"],
+                "global_var_loss": global_metrics["var"],
+                "global_power_mae_sched": global_metrics["power_mae_sched"],
+                "global_power_rmse_sched": global_metrics["power_rmse_sched"],
+            }
+        )
+
         print(
             f"[Round {rnd + 1:02d}/{args.rounds}] "
             f"power_scale={power_scale:.2f} | "
             f"sampled_clients={sampled} | "
-            f"avg_local_loss={np.mean(local_losses):.6f} || "
+            f"avg_local_loss={avg_local_loss:.6f} || "
             f"global_loss={global_metrics['loss']:.6f} | "
             f"global_pri={global_metrics['priority']:.6f} | "
             f"global_pwr={global_metrics['power']:.6f} | "
@@ -1042,6 +1117,8 @@ def main():
         os.makedirs(out_dir, exist_ok=True)
 
     torch.save(global_model.state_dict(), args.out)
+
+    save_history_csv(history, args.history_csv)
 
     print(f">>> Saved best FL traj shared priority+power model to: {args.out}")
     print(f">>> Best global_train_loss: {best_metric:.6f}")
