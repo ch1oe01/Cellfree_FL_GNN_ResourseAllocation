@@ -1,2 +1,4 @@
 cf_data/
 __pycache__/
+results*/
+checkpoints*/

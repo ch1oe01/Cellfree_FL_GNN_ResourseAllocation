@@ -556,6 +556,7 @@ def main():
 
     ap.add_argument("--num_clients", type=int, default=5)
     ap.add_argument("--rounds", type=int, default=20)
+    ap.add_argument("--clients_per_round", type=int, default=None)
     ap.add_argument("--local_epochs", type=int, default=1)
     ap.add_argument("--batch_size", type=int, default=8)
 
@@ -698,13 +699,25 @@ def main():
         round_corr_sum = 0.0
         round_mae_sum = 0.0
         round_rmse_sum = 0.0
-
         num_active_clients = 0
 
-        for cid, client_data in enumerate(client_sets):
+        active_client_ids = [i for i, c in enumerate(client_sets) if len(c) > 0]
+
+        if args.clients_per_round is None:
+            selected_client_ids = active_client_ids
+        else:
+            m = min(int(args.clients_per_round), len(active_client_ids))
+            rng_round = np.random.default_rng(int(args.seed) + int(rnd))
+            selected_client_ids = sorted(
+                rng_round.choice(active_client_ids, size=m, replace=False).tolist()
+            )
+
+        print(f">>> selected_clients={selected_client_ids}")
+
+        for cid in selected_client_ids:
+            client_data = client_sets[cid]
             if len(client_data) == 0:
                 continue
-
             local_state, local_n, local_metrics = local_train_one_client(
                 global_model=global_model,
                 client_dataset=client_data,

@@ -11,6 +11,13 @@ def main():
     args = ap.parse_args()
 
     cfg = SimConfig(seed=args.seed)
+    cfg = SimConfig()
+    cfg.n_ap = 16
+    cfg.TopL = 8
+    cfg.Ca = 16
+    cfg.K = 20
+    cfg.Q = 2
+    
     label_with_teacher_b1(
         base_npz=args.base_npz,
         out_npz=args.out_npz,

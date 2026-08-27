@@ -29,7 +29,7 @@ class CellFreeNetwork:
         self.dt_slots = 1
 
         # Indoor ratio
-        self.p_indoor = 0.2
+        self.p_indoor = 0.8
 
         # UE single antenna
         ut_ant = Antenna(
